@@ -2,18 +2,21 @@
 """Watch for a free-tier limit and auto-rotate the Proton exit server.
 Triggers (any one rotates):
   1. WATCH_PATTERN in WATCH_UNIT's journal in the last WATCH_SINCE
-     (e.g. FreeUsageLimitError from your AI gateway), or
+     (e.g. FreeUsageLimitError from your AI gateway): the pattern must
+     appear at least WATCH_MIN_COUNT times (default 2). A real limit
+     arrives as a burst (14-22 lines in one minute); a single stray
+     line never rotates. This is the primary 429 signal: the gateway
+     logs the 429 in its own journal (the 9Router journal never does,
+     and a failed request is never recorded in its usageHistory), so
+     journal grep on the gateway unit sees it.
   2. the endpoint probe (PROBE_CMD, a command that prints the gateway's
      HTTP status): a 429 confirmed by a second 429 PROBE_CONFIRM_SECS
      later. A single 429 never rotates: the free limit flaps (200, then
      429, then 200 again within minutes), so the confirm step is the
      debounce. Any other status (200, 502, 503, 000) never rotates on
-     its own. This is the primary 429 signal: neither the gateway nor
-     the 9Router journal ever logs the 429 (verified 2026-11-23: zero
-     FreeUsageLimitError/429/rate-limit lines in 3h of both journals,
-     empty mitm log dir), the 429 only exists in the HTTP response to
-     the caller, so journal grep alone is blind. The probe costs one
-     tiny completion per 5-minute tick.
+     its own. When PROBE_CMD is empty the probe is off entirely and the
+     watcher relies on the journal only; the probe costs one tiny
+     completion per 5-minute tick while it is on.
   3. a dead tunnel: BOTH inside-ns egress and via-proxy egress fail
      while the default namespace still reaches the internet.
 Gateway mode (GATEWAY_MODE): the gateway can run on the host's own IP
@@ -22,10 +25,14 @@ behind the FreeHop proxy ("proxy", the original behaviour). In direct
 mode a confirmed 429 switches the gateway to the proxy (restore the
 proxy drop-in, restart the gateway, no rotate spent: the current exit
 is healthy, only the local IP is limited); in proxy mode the watcher
-tries returning to direct every RETURN_CHECK_MINS once the gateway is
-healthy, so the gateway does not stay on the proxy forever. Both
-switches are bounded: a return is attempted at most once per
-RETURN_CHECK_MINS, and a switch that fails restores the previous mode.
+tries returning to direct blind (no probe): at most once per
+DIRECT_RETURN_MINS (default 6h) and only while the journal has been
+quiet of the limit pattern for DIRECT_RETURN_QUIET (default 1h), so
+the gateway does not stay on the proxy forever and does not flap
+during an active incident. The next tick verifies the return from the
+journal: a fresh 429 burst switches back to the proxy. A return that
+fails restores the previous mode. With the probe on, the return uses
+the probe 200 instead, at most once per RETURN_CHECK_MINS.
 The current mode lives in watch-state.json (gateway_mode) so a restart
 does not forget it. The FreeHop tunnel stays up in both modes: in
 direct mode it is the fallback, so doctor still checks it.
@@ -73,6 +80,9 @@ ROTATE_PY = os.path.join(_HERE, "freehop-rotate.py")
 WATCH_UNIT = CFG("WATCH_UNIT", "")
 WATCH_PATTERN = CFG("WATCH_PATTERN", "FreeUsageLimitError")
 WATCH_SINCE = CFG("WATCH_SINCE", "10 minutes ago")
+WATCH_MIN_COUNT = int(CFG("WATCH_MIN_COUNT", "2") or 2)
+DIRECT_RETURN_MINS = int(CFG("DIRECT_RETURN_MINS", "360") or 360)
+DIRECT_RETURN_QUIET = CFG("DIRECT_RETURN_QUIET", "1 hour ago")
 PROBE_CMD = CFG("PROBE_CMD", "")
 PROBE_CONFIRM_SECS = int(CFG("PROBE_CONFIRM_SECS", "120") or 120)
 POST_ROTATE_HOOK = CFG("POST_ROTATE_HOOK", "")
@@ -130,16 +140,43 @@ def run_shell(cmd, timeout=120):
     r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)
     return r.returncode, r.stdout.strip(), r.stderr.strip()
 
-def has_limit_recent():
+def has_limit_recent(since=None, min_count=None):
+    """True if WATCH_PATTERN appears at least min_count times (default
+    WATCH_MIN_COUNT) in WATCH_UNIT's journal since `since` (default
+    WATCH_SINCE). A real limit is a burst of many lines; one stray
+    line is not a limit. Callers that only need to know whether ANY
+    429 happened recently pass min_count=1."""
     if not WATCH_UNIT:
         return False
+    if since is None:
+        since = WATCH_SINCE
+    if min_count is None:
+        min_count = WATCH_MIN_COUNT
     try:
-        rc, out, err = run(["journalctl", "--user", "-u", WATCH_UNIT, "--since", WATCH_SINCE, "--no-pager"], timeout=30)
-        if WATCH_PATTERN in out:
-            return True
+        rc, out, err = run(["journalctl", "--user", "-u", WATCH_UNIT, "--since", since, "--no-pager"], timeout=30)
+        count = sum(1 for line in out.splitlines() if WATCH_PATTERN in line)
+        if count:
+            log(f"journal {WATCH_PATTERN!r} x{count} since {since} (need {min_count})")
+        return count >= min_count
     except Exception as e:
         log(f"journal check err {e}")
     return False
+
+def blind_return_due(st):
+    """True if a blind return to direct is due: at least
+    DIRECT_RETURN_MINS since the last attempt and since the mode
+    switched to proxy, and no limit pattern at all in the journal for
+    DIRECT_RETURN_QUIET. The journal here is a quiet-check, not a
+    health check: in proxy mode a 429 means the exit is limited, so a
+    burst means an incident is active and the return waits."""
+    now = int(time.time())
+    if now - st.get("last_return_attempt", 0) < DIRECT_RETURN_MINS * 60:
+        return False
+    if now - st.get("mode_since", 0) < DIRECT_RETURN_MINS * 60:
+        return False
+    if has_limit_recent(since=DIRECT_RETURN_QUIET, min_count=1):
+        return False
+    return True
 
 def probe(cmd, timeout=15):
     try:
@@ -334,7 +371,7 @@ def switch_to_proxy(st):
     if wait_gateway_200():
         st["gateway_mode"] = "proxy"; st["mode_since"] = int(time.time())
         save_state(st)
-        log("gateway now on FreeHop proxy, probe 200")
+        log("gateway now on FreeHop proxy")
         return True
     log("gateway still not 200 behind proxy, switch failed")
     return False
@@ -358,7 +395,7 @@ def switch_to_direct(st):
     if wait_gateway_200():
         st["gateway_mode"] = "direct"; st["mode_since"] = int(time.time())
         save_state(st)
-        log("gateway back on direct egress, probe 200")
+        log("gateway back on direct egress")
         return True
     log("direct still limited, restoring proxy")
     set_dropin(True)
@@ -413,6 +450,14 @@ def main():
                     mode = st.get("gateway_mode", "proxy")
                 log("gateway probe 200, healthy, no rotate")
                 return 0
+        elif mode == "proxy" and blind_return_due(st):
+            # No probe: return to direct blind. The next tick verifies
+            # from the journal: a fresh 429 burst switches back to
+            # proxy, so a bad return costs at most one tick on direct.
+            switch_to_direct(st)
+            mode = st.get("gateway_mode", "proxy")
+            log("blind return attempted, no rotate")
+            return 0
         if reason is None and tunnel_dead():
             reason = "tunnel dead"
         if reason is None:

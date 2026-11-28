@@ -71,6 +71,10 @@ WATCH_UNIT=
 WATCH_PATTERN=FreeUsageLimitError
 # Multi-word values must be quoted: this file is sourced by bash.
 WATCH_SINCE="10 minutes ago"
+# How many pattern lines in the window count as a real limit. A real
+# limit arrives as a burst (14-22 lines in one minute); one stray line
+# never rotates.
+WATCH_MIN_COUNT=2
 
 # Command run after a successful rotate (e.g. restart your gateway so it
 # drops its cached session). Leave empty for none.
@@ -84,8 +88,10 @@ TEST_CMD=
 
 # Endpoint probe: command that prints the gateway's HTTP status code
 # (200, 429, ...) and nothing else. The watcher runs it every tick; it
-# is the primary 429 signal, because the gateway's journal never logs
-# the 429 (the 429 only exists in the HTTP response to the caller).
+# is an extra 429 signal for gateways whose journal does not log the
+# 429 (the 429 only exists in the HTTP response to the caller).
+# Gateways that do log it (e.g. Hermes logs FreeUsageLimitError) are
+# already detected from the journal, see WATCH_PATTERN above.
 # A 429 is only acted on after a second 429 PROBE_CONFIRM_SECS later,
 # so a short 429 flap never rotates. Any other status never rotates.
 # Leave empty to keep journal-only detection (blind on gateways that
@@ -102,9 +108,13 @@ PROBE_CONFIRM_SECS=120
 # direct: the gateway runs on the host's own IP, FreeHop is the
 #   fallback. On a confirmed 429 the watcher switches the gateway to
 #   the proxy (restores the drop-in, restarts the gateway, no rotate
-#   spent); while on the proxy it tries returning to direct every
-#   RETURN_CHECK_MINS once the gateway is healthy. A failed return
-#   restores the proxy, so the gateway is never stranded. The tunnel
+#   spent); while on the proxy it tries returning to direct: with the
+#   probe on, every RETURN_CHECK_MINS once the probe answers 200; with
+#   the probe off, blind, at most once per DIRECT_RETURN_MINS and only
+#   while the journal has been quiet of the limit pattern for
+#   DIRECT_RETURN_QUIET (the next tick verifies from the journal).
+#   A failed return restores the proxy, so the gateway is never stranded.
+#   The tunnel
 #   stays up in both modes (it is the fallback), so doctor still
 #   checks it. Needs GATEWAY_DROPIN to point at the gateway's proxy
 #   drop-in (example: 9Router's freehop-proxy.conf) and GATEWAY_SERVICE
@@ -114,6 +124,9 @@ GATEWAY_SERVICE=9router.service
 GATEWAY_DROPIN=~/.config/systemd/user/9router.service.d/freehop-proxy.conf
 # Minutes between return-to-direct attempts while on the proxy.
 RETURN_CHECK_MINS=30
+# Blind-return spacing (probe off only) and journal quiet window.
+DIRECT_RETURN_MINS=360
+DIRECT_RETURN_QUIET="1 hour ago"
 
 # Rotate limits (same shape as the production setup that ran this nightly)
 MIN_INTERVAL_MIN=10
